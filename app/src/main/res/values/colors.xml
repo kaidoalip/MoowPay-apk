@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="moow_primary">#2563EB</color>
+    <color name="moow_bg_light">#E9EEF5</color>
+    <color name="moow_surface_light">#FFFFFF</color>
+    <color name="moow_bg_dark">#0B1120</color>
+</resources>

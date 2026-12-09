@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.MoowPay" parent="Theme.AppCompat.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/moow_primary</item>
+        <item name="colorPrimaryDark">@color/moow_surface_light</item>
+        <item name="colorAccent">@color/moow_primary</item>
+        <item name="android:windowBackground">@color/moow_bg_light</item>
+        <item name="android:statusBarColor">@color/moow_surface_light</item>
+        <item name="android:navigationBarColor">@color/moow_surface_light</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+</resources>
