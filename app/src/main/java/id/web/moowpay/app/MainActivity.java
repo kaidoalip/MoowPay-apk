@@ -137,7 +137,7 @@ public class MainActivity extends AppCompatActivity {
                             + "h2{margin:0 0 8px;font-size:18px}p{margin:0 0 18px;font-size:14px;color:#475569}"
                             + "button{background:#2563EB;color:#fff;border:none;border-radius:10px;padding:12px 20px;font-weight:700;font-size:14px;width:100%}</style></head>"
                             + "<body><div class='box'><h2>Koneksi Terputus</h2><p>Periksa internet Anda lalu coba muat ulang halaman MoowPay.</p>"
-                            + "<button onclick="location.href='" + START_URL + "'">Coba Lagi</button></div></body></html>";
+                            + "<button onclick=\"location.href='" + START_URL + "'\">Coba Lagi</button></div></body></html>";
                     view.loadDataWithBaseURL(null, offlineHtml, "text/html", "UTF-8", null);
                 }
             }
