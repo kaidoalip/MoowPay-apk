@@ -23,12 +23,20 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Build MoowPay APK (Debug - Siap Install)
-        run: gradle assembleDebug --no-daemon
+      - name: Decode Release Keystore
+        run: echo "${{ secrets.MOOWPAY_KEYSTORE_BASE64 }}" | base64 --decode > app/moowpay-release.jks
+
+      - name: Build MoowPay APK (Signed Release)
+        env:
+          MOOWPAY_KEYSTORE_PATH: ${{ github.workspace }}/app/moowpay-release.jks
+          MOOWPAY_KEYSTORE_PASSWORD: ${{ secrets.MOOWPAY_KEYSTORE_PASSWORD }}
+          MOOWPAY_KEY_ALIAS: ${{ secrets.MOOWPAY_KEY_ALIAS }}
+          MOOWPAY_KEY_PASSWORD: ${{ secrets.MOOWPAY_KEY_PASSWORD }}
+        run: gradle assembleRelease --no-daemon
 
       - name: Upload MoowPay APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MoowPay-v2.5.1-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: MoowPay-v2.5.2-Release-APK
+          path: app/build/outputs/apk/release/app-release.apk
           retention-days: 30
