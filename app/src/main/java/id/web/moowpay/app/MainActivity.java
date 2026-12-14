@@ -73,7 +73,7 @@ public class MainActivity extends AppCompatActivity {
         s.setDisplayZoomControls(false);
         s.setSupportMultipleWindows(false);
         s.setCacheMode(WebSettings.LOAD_DEFAULT);
-        s.setUserAgentString(s.getUserAgentString() + " MoowPayApp/2.5.1");
+        s.setUserAgentString(s.getUserAgentString() + " MoowPayApp/" + BuildConfig.VERSION_NAME);
 
         CookieManager cm = CookieManager.getInstance();
         cm.setAcceptCookie(true);
