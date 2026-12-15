@@ -112,12 +112,14 @@ public class MainActivity extends AppCompatActivity {
             @Override
             public void onPageStarted(WebView view, String url, Bitmap favicon) {
                 progressBar.setVisibility(View.VISIBLE);
+                syncSwipeRefreshForUrl(url);
             }
 
             @Override
             public void onPageFinished(WebView view, String url) {
                 progressBar.setVisibility(View.GONE);
                 swipeRefresh.setRefreshing(false);
+                syncSwipeRefreshForUrl(url);
                 CookieManager.getInstance().flush();
                 // Sinkronkan warna status bar dengan tema aktif web
                 view.evaluateJavascript(
@@ -210,6 +212,28 @@ public class MainActivity extends AppCompatActivity {
         } else {
             webView.loadUrl(START_URL);
         }
+    }
+
+
+    // Nonaktifkan pull-to-refresh di halaman chat agar scroll pesan lama ke atas tidak memicu reload
+    private void syncSwipeRefreshForUrl(String url) {
+        boolean disable = false;
+        if (url != null) {
+            try {
+                String path = Uri.parse(url).getPath();
+                if (path != null) {
+                    String p = path.toLowerCase();
+                    if (p.equals("/chat") || p.startsWith("/chat.") || p.startsWith("/chat/")
+                            || p.equals("/dm") || p.startsWith("/dm.") || p.startsWith("/dm/")) {
+                        disable = true;
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
+        if (disable) {
+            swipeRefresh.setRefreshing(false);
+        }
+        swipeRefresh.setEnabled(!disable);
     }
 
     private void openExternal(Uri uri) {
