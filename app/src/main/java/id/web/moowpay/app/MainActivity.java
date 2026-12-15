@@ -6,8 +6,10 @@ import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.provider.Settings;
 import android.view.View;
 import android.view.Window;
 import android.webkit.CookieManager;
@@ -27,9 +29,18 @@ import androidx.activity.OnBackPressedCallback;
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.appcompat.app.AppCompatActivity;
+import androidx.core.content.FileProvider;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
 import androidx.swiperefreshlayout.widget.SwipeRefreshLayout;
+
+import org.json.JSONObject;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
 
 public class MainActivity extends AppCompatActivity {
 
@@ -41,6 +52,8 @@ public class MainActivity extends AppCompatActivity {
     private ProgressBar progressBar;
     private ValueCallback<Uri[]> filePathCallback;
     private long lastBackPressMs = 0L;
+    private volatile boolean apkDownloading = false;
+    private File pendingApkFile = null;
 
     private final ActivityResultLauncher<Intent> fileChooserLauncher =
             registerForActivityResult(new ActivityResultContracts.StartActivityForResult(), result -> {
@@ -48,6 +61,17 @@ public class MainActivity extends AppCompatActivity {
                 Uri[] uris = WebChromeClient.FileChooserParams.parseResult(result.getResultCode(), result.getData());
                 filePathCallback.onReceiveValue(uris);
                 filePathCallback = null;
+            });
+
+    private final ActivityResultLauncher<Intent> unknownSourcesLauncher =
+            registerForActivityResult(new ActivityResultContracts.StartActivityForResult(), result -> {
+                if (pendingApkFile != null && pendingApkFile.exists()) {
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || getPackageManager().canRequestPackageInstalls()) {
+                        launchApkInstaller(pendingApkFile);
+                    } else {
+                        Toast.makeText(this, "Izin instalasi belum diaktifkan", Toast.LENGTH_SHORT).show();
+                    }
+                }
             });
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -95,6 +119,12 @@ public class MainActivity extends AppCompatActivity {
 
                 // Admin tetap khusus via browser eksternal (keamanan akun admin)
                 if (APP_HOST.equals(host) && path.startsWith("/admin")) {
+                    openExternal(uri);
+                    return true;
+                }
+
+                // Tautan file APK langsung buka eksternal jika tidak lewat In-App Updater
+                if (APP_HOST.equals(host) && (path.startsWith("/download/") || path.endsWith(".apk"))) {
                     openExternal(uri);
                     return true;
                 }
@@ -168,7 +198,11 @@ public class MainActivity extends AppCompatActivity {
 
         webView.setDownloadListener((url, userAgent, contentDisposition, mimeType, contentLength) -> {
             try {
-                if (url.startsWith("http://") || url.startsWith("https://")) {
+                if (url != null && (url.toLowerCase().contains(".apk") || "application/vnd.android.package-archive".equalsIgnoreCase(mimeType))) {
+                    openExternal(Uri.parse(url));
+                    return;
+                }
+                if (url != null && (url.startsWith("http://") || url.startsWith("https://"))) {
                     DownloadManager.Request req = new DownloadManager.Request(Uri.parse(url));
                     req.setMimeType(mimeType);
                     req.addRequestHeader("Cookie", CookieManager.getInstance().getCookie(url));
@@ -182,7 +216,7 @@ public class MainActivity extends AppCompatActivity {
                         dm.enqueue(req);
                         Toast.makeText(this, "Mengunduh " + filename + "...", Toast.LENGTH_SHORT).show();
                     }
-                } else {
+                } else if (url != null) {
                     openExternal(Uri.parse(url));
                 }
             } catch (Exception e) {
@@ -193,17 +227,25 @@ public class MainActivity extends AppCompatActivity {
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
             @Override
             public void handleOnBackPressed() {
-                if (webView.canGoBack()) {
-                    webView.goBack();
-                } else {
-                    long now = System.currentTimeMillis();
-                    if (now - lastBackPressMs < 2000L) {
-                        finish();
-                    } else {
-                        lastBackPressMs = now;
-                        Toast.makeText(MainActivity.this, "Tekan sekali lagi untuk keluar", Toast.LENGTH_SHORT).show();
-                    }
-                }
+                webView.evaluateJavascript(
+                        "(function(){return (typeof window.__mpCloseOpenModal==='function' && window.__mpCloseOpenModal()) ? '1' : '0';})();",
+                        val -> {
+                            if (val != null && val.contains("1")) {
+                                return;
+                            }
+                            if (webView.canGoBack()) {
+                                webView.goBack();
+                            } else {
+                                long now = System.currentTimeMillis();
+                                if (now - lastBackPressMs < 2000L) {
+                                    finish();
+                                } else {
+                                    lastBackPressMs = now;
+                                    Toast.makeText(MainActivity.this, "Tekan sekali lagi untuk keluar", Toast.LENGTH_SHORT).show();
+                                }
+                            }
+                        }
+                );
             }
         });
 
@@ -213,7 +255,6 @@ public class MainActivity extends AppCompatActivity {
             webView.loadUrl(START_URL);
         }
     }
-
 
     // Nonaktifkan pull-to-refresh di halaman chat agar scroll pesan lama ke atas tidak memicu reload
     private void syncSwipeRefreshForUrl(String url) {
@@ -234,6 +275,119 @@ public class MainActivity extends AppCompatActivity {
             swipeRefresh.setRefreshing(false);
         }
         swipeRefresh.setEnabled(!disable);
+    }
+
+    private void emitUpdateProgress(int pct, String msg, boolean isError) {
+        final String safeMsg = JSONObject.quote(msg == null ? "" : msg);
+        runOnUiThread(() -> {
+            if (webView != null) {
+                webView.evaluateJavascript(
+                        "(function(){if(typeof window.__mpUpdateProgress==='function'){window.__mpUpdateProgress("
+                                + pct + "," + safeMsg + "," + (isError ? "true" : "false") + ");}})();",
+                        null
+                );
+            }
+        });
+    }
+
+    private void startInAppApkUpdate(String rawUrl) {
+        if (apkDownloading) return;
+        if (rawUrl == null || (!rawUrl.startsWith("https://") && !rawUrl.startsWith("http://"))) {
+            emitUpdateProgress(0, "Tautan pembaruan tidak valid.", true);
+            return;
+        }
+        apkDownloading = true;
+        emitUpdateProgress(2, "Menghubungkan ke server...", false);
+
+        new Thread(() -> {
+            HttpURLConnection conn = null;
+            try {
+                String currentUrl = rawUrl;
+                int redirects = 0;
+                while (redirects < 5) {
+                    conn = (HttpURLConnection) new URL(currentUrl).openConnection();
+                    conn.setConnectTimeout(15000);
+                    conn.setReadTimeout(30000);
+                    conn.setInstanceFollowRedirects(false);
+                    String cookie = CookieManager.getInstance().getCookie(currentUrl);
+                    if (cookie != null && !cookie.isEmpty()) {
+                        conn.setRequestProperty("Cookie", cookie);
+                    }
+                    conn.setRequestProperty("User-Agent", "MoowPayApp/" + BuildConfig.VERSION_NAME);
+                    int code = conn.getResponseCode();
+                    if (code == HttpURLConnection.HTTP_MOVED_PERM || code == HttpURLConnection.HTTP_MOVED_TEMP || code == 307 || code == 308) {
+                        String loc = conn.getHeaderField("Location");
+                        conn.disconnect();
+                        if (loc == null || loc.isEmpty()) throw new Exception("Redirect kosong");
+                        currentUrl = loc;
+                        redirects++;
+                        continue;
+                    }
+                    if (code != HttpURLConnection.HTTP_OK) {
+                        throw new Exception("HTTP " + code);
+                    }
+                    break;
+                }
+
+                long total = conn.getContentLengthLong();
+                File dir = new File(getCacheDir(), "updates");
+                if (!dir.exists()) dir.mkdirs();
+                File tmp = new File(dir, "moowpay-update.apk.tmp");
+                File out = new File(dir, "moowpay-update.apk");
+
+                try (InputStream in = conn.getInputStream(); FileOutputStream fos = new FileOutputStream(tmp)) {
+                    byte[] buf = new byte[16384];
+                    long done = 0;
+                    int read;
+                    int lastPct = 2;
+                    long lastEmit = System.currentTimeMillis();
+                    while ((read = in.read(buf)) != -1) {
+                        fos.write(buf, 0, read);
+                        done += read;
+                        long now = System.currentTimeMillis();
+                        int pct = total > 0 ? (int) Math.min(99, (done * 100L) / total) : Math.min(95, lastPct + 3);
+                        if (pct >= lastPct + 2 || now - lastEmit >= 120) {
+                            lastPct = pct;
+                            lastEmit = now;
+                            emitUpdateProgress(pct, "Mengunduh pembaruan...", false);
+                        }
+                    }
+                }
+                if (out.exists()) out.delete();
+                if (!tmp.renameTo(out)) throw new Exception("Gagal menyimpan file APK");
+
+                pendingApkFile = out;
+                emitUpdateProgress(100, "Unduhan selesai, membuka installer...", false);
+                runOnUiThread(() -> requestInstallOrLaunch(out));
+            } catch (Exception e) {
+                emitUpdateProgress(0, "Gagal mengunduh (" + e.getMessage() + ")", true);
+            } finally {
+                if (conn != null) conn.disconnect();
+                apkDownloading = false;
+            }
+        }).start();
+    }
+
+    private void requestInstallOrLaunch(File apkFile) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !getPackageManager().canRequestPackageInstalls()) {
+            Toast.makeText(this, "Aktifkan izin 'Instal aplikasi tidak dikenal' untuk MOOWPAY", Toast.LENGTH_LONG).show();
+            Intent perm = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + getPackageName()));
+            unknownSourcesLauncher.launch(perm);
+            return;
+        }
+        launchApkInstaller(apkFile);
+    }
+
+    private void launchApkInstaller(File apkFile) {
+        try {
+            Uri contentUri = FileProvider.getUriForFile(this, getPackageName() + ".fileprovider", apkFile);
+            Intent intent = new Intent(Intent.ACTION_VIEW);
+            intent.setDataAndType(contentUri, "application/vnd.android.package-archive");
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(intent);
+        } catch (Exception e) {
+            Toast.makeText(this, "Gagal membuka installer Android", Toast.LENGTH_SHORT).show();
+        }
     }
 
     private void openExternal(Uri uri) {
@@ -261,6 +415,18 @@ public class MainActivity extends AppCompatActivity {
         @JavascriptInterface
         public void setTheme(boolean isDark) {
             runOnUiThread(() -> applySystemBars(isDark));
+        }
+
+        @JavascriptInterface
+        public void downloadAndInstallApk(String url) {
+            startInAppApkUpdate(url);
+        }
+
+        @JavascriptInterface
+        public void openExternalUrl(String url) {
+            if (url != null && (url.startsWith("https://") || url.startsWith("http://"))) {
+                runOnUiThread(() -> openExternal(Uri.parse(url)));
+            }
         }
     }
 
