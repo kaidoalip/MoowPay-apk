@@ -6,14 +6,22 @@ import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.net.Uri;
+import android.net.http.SslError;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.Settings;
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyPermanentlyInvalidatedException;
+import android.security.keystore.KeyProperties;
+import android.util.Base64;
 import android.view.View;
 import android.view.Window;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
+import android.webkit.SslErrorHandler;
 import android.webkit.URLUtil;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
@@ -28,7 +36,11 @@ import android.widget.Toast;
 import androidx.activity.OnBackPressedCallback;
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
+import androidx.annotation.NonNull;
 import androidx.appcompat.app.AppCompatActivity;
+import androidx.biometric.BiometricManager;
+import androidx.biometric.BiometricPrompt;
+import androidx.core.content.ContextCompat;
 import androidx.core.content.FileProvider;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
@@ -41,17 +53,34 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.KeyStore;
+import java.security.MessageDigest;
+import java.security.PrivateKey;
+import java.security.PublicKey;
+import java.security.Signature;
+import java.security.cert.Certificate;
+import java.security.spec.ECGenParameterSpec;
+import java.util.Arrays;
 
 public class MainActivity extends AppCompatActivity {
 
     private static final String APP_HOST = "moowpay.web.id";
+    private static final String APP_ORIGIN = "https://moowpay.web.id";
     private static final String START_URL = "https://moowpay.web.id/dashboard?app=1";
+    private static final String BIO_KEYSTORE = "AndroidKeyStore";
+    private static final String BIO_KEY_ALIAS = "moowpay_bio_ec256_v1";
 
     private WebView webView;
     private SwipeRefreshLayout swipeRefresh;
     private ProgressBar progressBar;
     private ValueCallback<Uri[]> filePathCallback;
     private long lastBackPressMs = 0L;
+    private static final long LOADING_TIMEOUT_MS = 8000L;
+    private final Handler uiHandler = new Handler(Looper.getMainLooper());
+    private final Runnable loadingTimeoutGuard = this::resetLoadingIndicators;
     private volatile boolean apkDownloading = false;
     private File pendingApkFile = null;
 
@@ -106,7 +135,10 @@ public class MainActivity extends AppCompatActivity {
         webView.addJavascriptInterface(new AndroidBridge(), "MoowPayAndroid");
 
         swipeRefresh.setColorSchemeColors(Color.parseColor("#2563EB"));
-        swipeRefresh.setOnRefreshListener(() -> webView.reload());
+        swipeRefresh.setOnRefreshListener(() -> {
+            scheduleLoadingTimeout();
+            webView.reload();
+        });
         swipeRefresh.setOnChildScrollUpCallback((parent, child) -> webView.getScrollY() > 0);
 
         webView.setWebViewClient(new WebViewClient() {
@@ -142,13 +174,13 @@ public class MainActivity extends AppCompatActivity {
             @Override
             public void onPageStarted(WebView view, String url, Bitmap favicon) {
                 progressBar.setVisibility(View.VISIBLE);
+                scheduleLoadingTimeout();
                 syncSwipeRefreshForUrl(url);
             }
 
             @Override
             public void onPageFinished(WebView view, String url) {
-                progressBar.setVisibility(View.GONE);
-                swipeRefresh.setRefreshing(false);
+                resetLoadingIndicators();
                 syncSwipeRefreshForUrl(url);
                 CookieManager.getInstance().flush();
                 // Sinkronkan warna status bar dengan tema aktif web
@@ -159,10 +191,15 @@ public class MainActivity extends AppCompatActivity {
             }
 
             @Override
+            public void onReceivedSslError(WebView view, SslErrorHandler handler, SslError error) {
+                resetLoadingIndicators();
+                handler.cancel();
+            }
+
+            @Override
             public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
                 if (request != null && request.isForMainFrame()) {
-                    swipeRefresh.setRefreshing(false);
-                    progressBar.setVisibility(View.GONE);
+                    resetLoadingIndicators();
                     String offlineHtml = "<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
                             + "<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;font-family:sans-serif;background:#E9EEF5;color:#0F172A;padding:24px;text-align:center}"
                             + ".box{background:#fff;border:1.5px solid #CBD5E1;border-radius:16px;padding:24px;max-width:320px;width:100%}"
@@ -179,7 +216,7 @@ public class MainActivity extends AppCompatActivity {
             @Override
             public void onProgressChanged(WebView view, int newProgress) {
                 progressBar.setProgress(newProgress);
-                if (newProgress >= 100) progressBar.setVisibility(View.GONE);
+                if (newProgress >= 100) resetLoadingIndicators();
             }
 
             @Override
@@ -411,6 +448,236 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
+    private static String toBase64Url(byte[] data) {
+        return Base64.encodeToString(data, Base64.URL_SAFE | Base64.NO_PADDING | Base64.NO_WRAP);
+    }
+
+    private static String deriveBioCredentialId(byte[] spkiBytes) throws Exception {
+        byte[] hash = MessageDigest.getInstance("SHA-256").digest(spkiBytes);
+        return toBase64Url(Arrays.copyOf(hash, 24));
+    }
+
+    private boolean checkBiometricStrongAvailable() {
+        try {
+            BiometricManager bm = BiometricManager.from(this);
+            return bm.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+                    == BiometricManager.BIOMETRIC_SUCCESS;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private void emitBioResult(String reqId, JSONObject payload) {
+        final String safeId = JSONObject.quote(reqId == null ? "" : reqId);
+        final String safeJson = JSONObject.quote(payload == null ? "{}" : payload.toString());
+        runOnUiThread(() -> {
+            if (webView != null) {
+                webView.evaluateJavascript(
+                        "(function(){if(typeof window.__mpBioResult==='function'){window.__mpBioResult("
+                                + safeId + "," + safeJson + ");}})();",
+                        null
+                );
+            }
+        });
+    }
+
+    private void emitBioError(String reqId, String message) {
+        try {
+            JSONObject err = new JSONObject();
+            err.put("ok", false);
+            err.put("error", message == null || message.isEmpty() ? "Verifikasi sidik jari gagal." : message);
+            emitBioResult(reqId, err);
+        } catch (Exception ignored) {}
+    }
+
+    private KeyPair generateHardwareBioKeyPair() throws Exception {
+        KeyStore ks = KeyStore.getInstance(BIO_KEYSTORE);
+        ks.load(null);
+        if (ks.containsAlias(BIO_KEY_ALIAS)) {
+            ks.deleteEntry(BIO_KEY_ALIAS);
+        }
+        KeyPairGenerator kpg = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, BIO_KEYSTORE);
+        KeyGenParameterSpec.Builder spec = new KeyGenParameterSpec.Builder(
+                BIO_KEY_ALIAS,
+                KeyProperties.PURPOSE_SIGN
+        )
+                .setDigests(KeyProperties.DIGEST_SHA256)
+                .setAlgorithmParameterSpec(new ECGenParameterSpec("secp256r1"))
+                .setUserAuthenticationRequired(true);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            spec.setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG);
+        } else {
+            spec.setUserAuthenticationValidityDurationSeconds(-1);
+        }
+        kpg.initialize(spec.build());
+        return kpg.generateKeyPair();
+    }
+
+    private void startNativeBioRegister(String reqId, String challenge, String origin) {
+        if (challenge == null || challenge.trim().isEmpty()) {
+            emitBioError(reqId, "Challenge pendaftaran sidik jari kosong.");
+            return;
+        }
+        final String safeOrigin = (origin == null || origin.trim().isEmpty()) ? APP_ORIGIN : origin.trim();
+        if (!APP_ORIGIN.equals(safeOrigin)) {
+            emitBioError(reqId, "Origin tidak diizinkan.");
+            return;
+        }
+        if (!checkBiometricStrongAvailable()) {
+            emitBioError(reqId, "Sensor sidik jari belum aktif atau tidak tersedia di perangkat ini.");
+            return;
+        }
+        runOnUiThread(() -> {
+            BiometricPrompt prompt = new BiometricPrompt(
+                    MainActivity.this,
+                    ContextCompat.getMainExecutor(MainActivity.this),
+                    new BiometricPrompt.AuthenticationCallback() {
+                        @Override
+                        public void onAuthenticationSucceeded(@NonNull BiometricPrompt.AuthenticationResult result) {
+                            try {
+                                KeyPair kp = generateHardwareBioKeyPair();
+                                byte[] spki = kp.getPublic().getEncoded();
+                                String credId = deriveBioCredentialId(spki);
+
+                                JSONObject clientData = new JSONObject();
+                                clientData.put("type", "webauthn.create");
+                                clientData.put("challenge", challenge.trim());
+                                clientData.put("origin", safeOrigin);
+                                byte[] clientBytes = clientData.toString().getBytes(StandardCharsets.UTF_8);
+
+                                String deviceLabel = (Build.MANUFACTURER + " " + Build.MODEL).trim();
+                                if (deviceLabel.isEmpty()) deviceLabel = "Android";
+                                if (deviceLabel.length() > 48) deviceLabel = deviceLabel.substring(0, 48);
+
+                                JSONObject out = new JSONObject();
+                                out.put("ok", true);
+                                out.put("credential_id", credId);
+                                out.put("spki_b64", toBase64Url(spki));
+                                out.put("clientDataJSON", toBase64Url(clientBytes));
+                                out.put("label", deviceLabel + " (APK)");
+                                emitBioResult(reqId, out);
+                            } catch (Exception e) {
+                                emitBioError(reqId, "Gagal membuat kunci sidik jari perangkat.");
+                            }
+                        }
+
+                        @Override
+                        public void onAuthenticationError(int errorCode, @NonNull CharSequence errString) {
+                            emitBioError(reqId, errString.toString());
+                        }
+                    }
+            );
+            BiometricPrompt.PromptInfo info = new BiometricPrompt.PromptInfo.Builder()
+                    .setTitle("Aktifkan Sidik Jari MOOWPAY")
+                    .setSubtitle("Sentuh sensor sidik jari untuk mendaftarkan perangkat ini")
+                    .setNegativeButtonText("Batal")
+                    .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+                    .build();
+            prompt.authenticate(info);
+        });
+    }
+
+    private void startNativeBioAuth(String reqId, String challenge, String origin) {
+        if (challenge == null || challenge.trim().isEmpty()) {
+            emitBioError(reqId, "Challenge verifikasi sidik jari kosong.");
+            return;
+        }
+        final String safeOrigin = (origin == null || origin.trim().isEmpty()) ? APP_ORIGIN : origin.trim();
+        if (!APP_ORIGIN.equals(safeOrigin)) {
+            emitBioError(reqId, "Origin tidak diizinkan.");
+            return;
+        }
+        if (!checkBiometricStrongAvailable()) {
+            emitBioError(reqId, "Sensor sidik jari tidak tersedia di perangkat ini.");
+            return;
+        }
+        runOnUiThread(() -> {
+            try {
+                KeyStore ks = KeyStore.getInstance(BIO_KEYSTORE);
+                ks.load(null);
+                if (!ks.containsAlias(BIO_KEY_ALIAS)) {
+                    emitBioError(reqId, "Sidik jari belum terdaftar di APK ini. Aktifkan di halaman Keamanan.");
+                    return;
+                }
+                PrivateKey privKey = (PrivateKey) ks.getKey(BIO_KEY_ALIAS, null);
+                Certificate cert = ks.getCertificate(BIO_KEY_ALIAS);
+                if (privKey == null || cert == null || cert.getPublicKey() == null) {
+                    emitBioError(reqId, "Kunci sidik jari tidak ditemukan. Aktifkan ulang di halaman Keamanan.");
+                    return;
+                }
+                final byte[] spki = cert.getPublicKey().getEncoded();
+                final String credId = deriveBioCredentialId(spki);
+
+                Signature sig = Signature.getInstance("SHA256withECDSA");
+                try {
+                    sig.initSign(privKey);
+                } catch (KeyPermanentlyInvalidatedException inv) {
+                    try { ks.deleteEntry(BIO_KEY_ALIAS); } catch (Exception ignored) {}
+                    emitBioError(reqId, "Sidik jari perangkat berubah. Nonaktifkan lalu aktifkan ulang di halaman Keamanan.");
+                    return;
+                }
+
+                BiometricPrompt prompt = new BiometricPrompt(
+                        MainActivity.this,
+                        ContextCompat.getMainExecutor(MainActivity.this),
+                        new BiometricPrompt.AuthenticationCallback() {
+                            @Override
+                            public void onAuthenticationSucceeded(@NonNull BiometricPrompt.AuthenticationResult result) {
+                                try {
+                                    BiometricPrompt.CryptoObject co = result.getCryptoObject();
+                                    Signature unlockedSig = co != null ? co.getSignature() : null;
+                                    if (unlockedSig == null) {
+                                        emitBioError(reqId, "Verifikasi kriptografi sidik jari tidak tersedia.");
+                                        return;
+                                    }
+                                    JSONObject clientData = new JSONObject();
+                                    clientData.put("type", "webauthn.get");
+                                    clientData.put("challenge", challenge.trim());
+                                    clientData.put("origin", safeOrigin);
+                                    byte[] clientBytes = clientData.toString().getBytes(StandardCharsets.UTF_8);
+
+                                    byte[] rpHash = MessageDigest.getInstance("SHA-256")
+                                            .digest(APP_HOST.getBytes(StandardCharsets.UTF_8));
+                                    byte[] authData = new byte[37];
+                                    System.arraycopy(rpHash, 0, authData, 0, 32);
+                                    authData[32] = 0x05; // UP (0x01) | UV (0x04)
+
+                                    byte[] clientHash = MessageDigest.getInstance("SHA-256").digest(clientBytes);
+                                    unlockedSig.update(authData);
+                                    unlockedSig.update(clientHash);
+                                    byte[] sigBytes = unlockedSig.sign();
+
+                                    JSONObject out = new JSONObject();
+                                    out.put("ok", true);
+                                    out.put("credential_id", credId);
+                                    out.put("authenticatorData", toBase64Url(authData));
+                                    out.put("clientDataJSON", toBase64Url(clientBytes));
+                                    out.put("signature", toBase64Url(sigBytes));
+                                    emitBioResult(reqId, out);
+                                } catch (Exception e) {
+                                    emitBioError(reqId, "Gagal menandatangani verifikasi sidik jari.");
+                                }
+                            }
+
+                            @Override
+                            public void onAuthenticationError(int errorCode, @NonNull CharSequence errString) {
+                                emitBioError(reqId, errString.toString());
+                            }
+                        }
+                );
+                BiometricPrompt.PromptInfo info = new BiometricPrompt.PromptInfo.Builder()
+                        .setTitle("Konfirmasi Sidik Jari")
+                        .setSubtitle("Verifikasi identitas Anda untuk melanjutkan transaksi MOOWPAY")
+                        .setNegativeButtonText("Gunakan PIN")
+                        .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+                        .build();
+                prompt.authenticate(info, new BiometricPrompt.CryptoObject(sig));
+            } catch (Exception e) {
+                emitBioError(reqId, "Gagal memulai verifikasi sidik jari.");
+            }
+        });
+    }
+
     public class AndroidBridge {
         @JavascriptInterface
         public void setTheme(boolean isDark) {
@@ -428,6 +695,21 @@ public class MainActivity extends AppCompatActivity {
                 runOnUiThread(() -> openExternal(Uri.parse(url)));
             }
         }
+
+        @JavascriptInterface
+        public boolean isBiometricAvailable() {
+            return checkBiometricStrongAvailable();
+        }
+
+        @JavascriptInterface
+        public void registerBiometric(String reqId, String challenge, String origin) {
+            startNativeBioRegister(reqId, challenge, origin);
+        }
+
+        @JavascriptInterface
+        public void authenticateBiometric(String reqId, String challenge, String origin) {
+            startNativeBioAuth(reqId, challenge, origin);
+        }
     }
 
     @Override
@@ -436,9 +718,39 @@ public class MainActivity extends AppCompatActivity {
         webView.saveState(outState);
     }
 
+    private void scheduleLoadingTimeout() {
+        uiHandler.removeCallbacks(loadingTimeoutGuard);
+        uiHandler.postDelayed(loadingTimeoutGuard, LOADING_TIMEOUT_MS);
+    }
+
+    private void resetLoadingIndicators() {
+        uiHandler.removeCallbacks(loadingTimeoutGuard);
+        if (swipeRefresh != null && swipeRefresh.isRefreshing()) {
+            swipeRefresh.setRefreshing(false);
+        }
+        if (progressBar != null && progressBar.getVisibility() != View.GONE) {
+            progressBar.setVisibility(View.GONE);
+        }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (webView != null) {
+            webView.onResume();
+        }
+        resetLoadingIndicators();
+    }
+
     @Override
     protected void onPause() {
         super.onPause();
         CookieManager.getInstance().flush();
+    }
+
+    @Override
+    protected void onDestroy() {
+        uiHandler.removeCallbacks(loadingTimeoutGuard);
+        super.onDestroy();
     }
 }
