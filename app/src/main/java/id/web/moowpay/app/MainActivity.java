@@ -17,6 +17,8 @@ import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyPermanentlyInvalidatedException;
 import android.security.keystore.KeyProperties;
 import android.util.Base64;
+import android.view.HapticFeedbackConstants;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.Window;
 import android.webkit.CookieManager;
@@ -75,6 +77,9 @@ public class MainActivity extends AppCompatActivity {
 
     private WebView webView;
     private SwipeRefreshLayout swipeRefresh;
+    private float edgeSwipeStartX = -1f;
+    private float edgeSwipeStartY = -1f;
+    private boolean edgeSwipeTracking = false;
     private ProgressBar progressBar;
     private ValueCallback<Uri[]> filePathCallback;
     private long lastBackPressMs = 0L;
@@ -710,6 +715,52 @@ public class MainActivity extends AppCompatActivity {
         public void authenticateBiometric(String reqId, String challenge, String origin) {
             startNativeBioAuth(reqId, challenge, origin);
         }
+
+        @JavascriptInterface
+        public void haptic(String style) {
+            runOnUiThread(() -> {
+                if (webView == null) return;
+                int code = "medium".equals(style)
+                        ? HapticFeedbackConstants.VIRTUAL_KEY
+                        : HapticFeedbackConstants.CLOCK_TICK;
+                try {
+                    webView.performHapticFeedback(code);
+                } catch (Exception ignored) { }
+            });
+        }
+    }
+
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent ev) {
+        if (ev != null && webView != null && webView.canGoBack()) {
+            float density = getResources().getDisplayMetrics().density;
+            int action = ev.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) {
+                edgeSwipeStartX = ev.getRawX();
+                edgeSwipeStartY = ev.getRawY();
+                edgeSwipeTracking = edgeSwipeStartX <= (28f * density);
+            } else if (action == MotionEvent.ACTION_MOVE && edgeSwipeTracking) {
+                float dx = ev.getRawX() - edgeSwipeStartX;
+                float dy = Math.abs(ev.getRawY() - edgeSwipeStartY);
+                if (dy > (32f * density) && dy > dx) {
+                    edgeSwipeTracking = false;
+                }
+            } else if (action == MotionEvent.ACTION_UP && edgeSwipeTracking) {
+                float dx = ev.getRawX() - edgeSwipeStartX;
+                float dy = Math.abs(ev.getRawY() - edgeSwipeStartY);
+                edgeSwipeTracking = false;
+                if (dx >= (72f * density) && dx > dy * 1.6f) {
+                    try {
+                        webView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+                    } catch (Exception ignored) { }
+                    getOnBackPressedDispatcher().onBackPressed();
+                    return true;
+                }
+            } else if (action == MotionEvent.ACTION_CANCEL) {
+                edgeSwipeTracking = false;
+            }
+        }
+        return super.dispatchTouchEvent(ev);
     }
 
     @Override
