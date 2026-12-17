@@ -50,6 +50,7 @@ import androidx.swiperefreshlayout.widget.SwipeRefreshLayout;
 
 import android.Manifest;
 import android.content.pm.PackageManager;
+import com.google.firebase.FirebaseApp;
 import com.google.firebase.messaging.FirebaseMessaging;
 import org.json.JSONObject;
 
@@ -339,16 +340,46 @@ public class MainActivity extends AppCompatActivity {
                 }
             }
         } catch (Exception ignored) { }
+        fetchFcmToken();
+    }
+
+    private void fetchFcmToken() {
         try {
+            if (FirebaseApp.getApps(this).isEmpty()) {
+                FirebaseApp.initializeApp(this);
+            }
             FirebaseMessaging.getInstance().getToken().addOnCompleteListener(task -> {
-                if (!task.isSuccessful() || task.getResult() == null) return;
+                if (!task.isSuccessful() || task.getResult() == null || task.getResult().isEmpty()) {
+                    String errMsg = (task.getException() != null && task.getException().getMessage() != null)
+                            ? task.getException().getMessage()
+                            : "empty_token";
+                    getSharedPreferences("moowpay_fcm", MODE_PRIVATE)
+                            .edit()
+                            .putString("err", errMsg)
+                            .apply();
+                    return;
+                }
                 String token = task.getResult();
                 getSharedPreferences("moowpay_fcm", MODE_PRIVATE)
                         .edit()
                         .putString("token", token)
+                        .remove("err")
                         .apply();
+                runOnUiThread(() -> {
+                    if (webView != null) {
+                        webView.evaluateJavascript(
+                                "window.__mpSyncFcm && window.__mpSyncFcm(" + JSONObject.quote(token) + ");",
+                                null
+                        );
+                    }
+                });
             });
-        } catch (Exception ignored) { }
+        } catch (Exception e) {
+            getSharedPreferences("moowpay_fcm", MODE_PRIVATE)
+                    .edit()
+                    .putString("err", e.getMessage() != null ? e.getMessage() : "init_exception")
+                    .apply();
+        }
     }
 
     // Nonaktifkan pull-to-refresh di halaman chat agar scroll pesan lama ke atas tidak memicu reload
@@ -786,6 +817,20 @@ public class MainActivity extends AppCompatActivity {
         public String getFcmToken() {
             try {
                 return getSharedPreferences("moowpay_fcm", MODE_PRIVATE).getString("token", "");
+            } catch (Exception ignored) {
+                return "";
+            }
+        }
+
+        @JavascriptInterface
+        public void refreshFcmToken() {
+            runOnUiThread(() -> fetchFcmToken());
+        }
+
+        @JavascriptInterface
+        public String getFcmError() {
+            try {
+                return getSharedPreferences("moowpay_fcm", MODE_PRIVATE).getString("err", "");
             } catch (Exception ignored) {
                 return "";
             }
