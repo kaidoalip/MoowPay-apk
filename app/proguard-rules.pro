@@ -4,3 +4,5 @@
     @android.webkit.JavascriptInterface <methods>;
 }
 -keep class id.web.moowpay.app.MainActivity$AndroidBridge { *; }
+
+-keep class id.web.moowpay.app.MoowPayMessagingService { *; }

@@ -48,6 +48,9 @@ import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
 import androidx.swiperefreshlayout.widget.SwipeRefreshLayout;
 
+import android.Manifest;
+import android.content.pm.PackageManager;
+import com.google.firebase.messaging.FirebaseMessaging;
 import org.json.JSONObject;
 
 import java.io.File;
@@ -291,11 +294,61 @@ public class MainActivity extends AppCompatActivity {
             }
         });
 
-        if (savedInstanceState != null) {
+        MoowPayMessagingService.ensureChannels(this);
+        initFcmAndPermission();
+
+        String deepUrl = extractSafeTargetUrl(getIntent());
+        if (deepUrl != null) {
+            webView.loadUrl(deepUrl);
+        } else if (savedInstanceState != null) {
             webView.restoreState(savedInstanceState);
         } else {
             webView.loadUrl(START_URL);
         }
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        String deepUrl = extractSafeTargetUrl(intent);
+        if (deepUrl != null && webView != null) {
+            webView.loadUrl(deepUrl);
+        }
+    }
+
+    private String extractSafeTargetUrl(Intent intent) {
+        if (intent == null) return null;
+        String u = intent.getStringExtra(MoowPayMessagingService.EXTRA_TARGET_URL);
+        if (u == null || u.isEmpty()) {
+            Bundle ex = intent.getExtras();
+            if (ex != null) u = ex.getString("url");
+        }
+        if (u != null && u.startsWith(APP_ORIGIN + "/")) {
+            return u;
+        }
+        return null;
+    }
+
+    private void initFcmAndPermission() {
+        try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                        != PackageManager.PERMISSION_GRANTED) {
+                    requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 4401);
+                }
+            }
+        } catch (Exception ignored) { }
+        try {
+            FirebaseMessaging.getInstance().getToken().addOnCompleteListener(task -> {
+                if (!task.isSuccessful() || task.getResult() == null) return;
+                String token = task.getResult();
+                getSharedPreferences("moowpay_fcm", MODE_PRIVATE)
+                        .edit()
+                        .putString("token", token)
+                        .apply();
+            });
+        } catch (Exception ignored) { }
     }
 
     // Nonaktifkan pull-to-refresh di halaman chat agar scroll pesan lama ke atas tidak memicu reload
@@ -725,6 +778,29 @@ public class MainActivity extends AppCompatActivity {
                         : HapticFeedbackConstants.CLOCK_TICK;
                 try {
                     webView.performHapticFeedback(code);
+                } catch (Exception ignored) { }
+            });
+        }
+
+        @JavascriptInterface
+        public String getFcmToken() {
+            try {
+                return getSharedPreferences("moowpay_fcm", MODE_PRIVATE).getString("token", "");
+            } catch (Exception ignored) {
+                return "";
+            }
+        }
+
+        @JavascriptInterface
+        public void requestNotificationPermission() {
+            runOnUiThread(() -> {
+                try {
+                    if (Build.VERSION.SDK_INT >= 33) {
+                        if (ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.POST_NOTIFICATIONS)
+                                != PackageManager.PERMISSION_GRANTED) {
+                            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 4401);
+                        }
+                    }
                 } catch (Exception ignored) { }
             });
         }
