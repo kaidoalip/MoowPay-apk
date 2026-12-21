@@ -9,6 +9,7 @@ import android.net.Uri;
 import android.net.http.SslError;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.CancellationSignal;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
@@ -32,7 +33,6 @@ import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
-import android.widget.ProgressBar;
 import android.widget.Toast;
 
 import androidx.activity.OnBackPressedCallback;
@@ -42,6 +42,15 @@ import androidx.annotation.NonNull;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.biometric.BiometricManager;
 import androidx.biometric.BiometricPrompt;
+import androidx.credentials.Credential;
+import androidx.credentials.CredentialManager;
+import androidx.credentials.CredentialManagerCallback;
+import androidx.credentials.CustomCredential;
+import androidx.credentials.GetCredentialRequest;
+import androidx.credentials.GetCredentialResponse;
+import androidx.credentials.exceptions.GetCredentialCancellationException;
+import androidx.credentials.exceptions.GetCredentialException;
+import androidx.credentials.exceptions.NoCredentialException;
 import androidx.core.content.ContextCompat;
 import androidx.core.content.FileProvider;
 import androidx.core.view.WindowCompat;
@@ -50,6 +59,8 @@ import androidx.swiperefreshlayout.widget.SwipeRefreshLayout;
 
 import android.Manifest;
 import android.content.pm.PackageManager;
+import com.google.android.libraries.identity.googleid.GetGoogleIdOption;
+import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential;
 import com.google.firebase.FirebaseApp;
 import com.google.firebase.messaging.FirebaseMessaging;
 import org.json.JSONObject;
@@ -84,7 +95,6 @@ public class MainActivity extends AppCompatActivity {
     private float edgeSwipeStartX = -1f;
     private float edgeSwipeStartY = -1f;
     private boolean edgeSwipeTracking = false;
-    private ProgressBar progressBar;
     private ValueCallback<Uri[]> filePathCallback;
     private long lastBackPressMs = 0L;
     private static final long LOADING_TIMEOUT_MS = 8000L;
@@ -120,7 +130,6 @@ public class MainActivity extends AppCompatActivity {
 
         webView = findViewById(R.id.webView);
         swipeRefresh = findViewById(R.id.swipeRefresh);
-        progressBar = findViewById(R.id.progressBar);
 
         applySystemBars(false);
 
@@ -182,7 +191,6 @@ public class MainActivity extends AppCompatActivity {
 
             @Override
             public void onPageStarted(WebView view, String url, Bitmap favicon) {
-                progressBar.setVisibility(View.VISIBLE);
                 scheduleLoadingTimeout();
                 syncSwipeRefreshForUrl(url);
             }
@@ -224,7 +232,6 @@ public class MainActivity extends AppCompatActivity {
         webView.setWebChromeClient(new WebChromeClient() {
             @Override
             public void onProgressChanged(WebView view, int newProgress) {
-                progressBar.setProgress(newProgress);
                 if (newProgress >= 100) resetLoadingIndicators();
             }
 
@@ -320,6 +327,15 @@ public class MainActivity extends AppCompatActivity {
 
     private String extractSafeTargetUrl(Intent intent) {
         if (intent == null) return null;
+        Uri dataUri = intent.getData();
+        if (dataUri != null
+                && "moowpay".equalsIgnoreCase(dataUri.getScheme())
+                && "oauth".equalsIgnoreCase(dataUri.getHost())) {
+            String claim = dataUri.getQueryParameter("t");
+            if (claim != null && claim.matches("^[A-Za-z0-9_-]{16,128}$")) {
+                return APP_ORIGIN + "/api/auth/google/claim?t=" + Uri.encode(claim);
+            }
+        }
         String u = intent.getStringExtra(MoowPayMessagingService.EXTRA_TARGET_URL);
         if (u == null || u.isEmpty()) {
             Bundle ex = intent.getExtras();
@@ -767,6 +783,98 @@ public class MainActivity extends AppCompatActivity {
         });
     }
 
+    private void emitGoogleNativeResult(String reqId, JSONObject payload) {
+        final String safeId = JSONObject.quote(reqId == null ? "" : reqId);
+        final String safeJson = JSONObject.quote(payload == null ? "{}" : payload.toString());
+        runOnUiThread(() -> {
+            if (webView != null) {
+                webView.evaluateJavascript(
+                        "(function(){if(typeof window.__mpGoogleNativeResult==='function'){window.__mpGoogleNativeResult("
+                                + safeId + "," + safeJson + ");}})();",
+                        null
+                );
+            }
+        });
+    }
+
+    private void emitGoogleNativeError(String reqId, String message, boolean cancelled) {
+        try {
+            JSONObject err = new JSONObject();
+            err.put("ok", false);
+            err.put("cancelled", cancelled);
+            err.put("error", message == null || message.isEmpty() ? "Gagal masuk dengan Google." : message);
+            emitGoogleNativeResult(reqId, err);
+        } catch (Exception ignored) {}
+    }
+
+    private void startNativeGoogleSignIn(String reqId, String webClientId) {
+        final String safeClientId = webClientId == null ? "" : webClientId.trim();
+        if (safeClientId.isEmpty() || !safeClientId.endsWith(".apps.googleusercontent.com")) {
+            emitGoogleNativeError(reqId, "Client ID Google tidak valid.", false);
+            return;
+        }
+        runOnUiThread(() -> {
+            try {
+                GetGoogleIdOption googleIdOption = new GetGoogleIdOption.Builder()
+                        .setFilterByAuthorizedAccounts(false)
+                        .setServerClientId(safeClientId)
+                        .setAutoSelectEnabled(false)
+                        .build();
+
+                GetCredentialRequest request = new GetCredentialRequest.Builder()
+                        .addCredentialOption(googleIdOption)
+                        .build();
+
+                CredentialManager cm = CredentialManager.create(MainActivity.this);
+                cm.getCredentialAsync(
+                        MainActivity.this,
+                        request,
+                        new CancellationSignal(),
+                        ContextCompat.getMainExecutor(MainActivity.this),
+                        new CredentialManagerCallback<GetCredentialResponse, GetCredentialException>() {
+                            @Override
+                            public void onResult(GetCredentialResponse result) {
+                                try {
+                                    Credential cred = result.getCredential();
+                                    if (cred instanceof CustomCredential
+                                            && GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL.equals(cred.getType())) {
+                                        GoogleIdTokenCredential gCred = GoogleIdTokenCredential.createFrom(cred.getData());
+                                        String idToken = gCred.getIdToken();
+                                        if (idToken == null || idToken.isEmpty()) {
+                                            emitGoogleNativeError(reqId, "Token akun Google kosong.", false);
+                                            return;
+                                        }
+                                        JSONObject out = new JSONObject();
+                                        out.put("ok", true);
+                                        out.put("id_token", idToken);
+                                        emitGoogleNativeResult(reqId, out);
+                                    } else {
+                                        emitGoogleNativeError(reqId, "Format kredensial Google tidak dikenali.", false);
+                                    }
+                                } catch (Exception e) {
+                                    emitGoogleNativeError(reqId, "Gagal membaca data akun Google.", false);
+                                }
+                            }
+
+                            @Override
+                            public void onError(@NonNull GetCredentialException e) {
+                                if (e instanceof GetCredentialCancellationException) {
+                                    emitGoogleNativeError(reqId, "Login Google dibatalkan.", true);
+                                } else if (e instanceof NoCredentialException) {
+                                    emitGoogleNativeError(reqId, "Tidak ada akun Google aktif di perangkat ini. Pastikan akun Gmail sudah masuk di pengaturan HP.", false);
+                                } else {
+                                    String msg = e.getMessage();
+                                    emitGoogleNativeError(reqId, (msg != null && !msg.trim().isEmpty()) ? msg : "Gagal membuka pemilih akun Google.", false);
+                                }
+                            }
+                        }
+                );
+            } catch (Exception e) {
+                emitGoogleNativeError(reqId, "Layanan Google Play tidak tersedia di perangkat ini.", false);
+            }
+        });
+    }
+
     public class AndroidBridge {
         @JavascriptInterface
         public void setTheme(boolean isDark) {
@@ -849,6 +957,16 @@ public class MainActivity extends AppCompatActivity {
                 } catch (Exception ignored) { }
             });
         }
+
+        @JavascriptInterface
+        public boolean isNativeGoogleSignInAvailable() {
+            return true;
+        }
+
+        @JavascriptInterface
+        public void signInWithGoogle(String reqId, String webClientId) {
+            startNativeGoogleSignIn(reqId, webClientId);
+        }
     }
 
     @Override
@@ -899,9 +1017,6 @@ public class MainActivity extends AppCompatActivity {
         uiHandler.removeCallbacks(loadingTimeoutGuard);
         if (swipeRefresh != null && swipeRefresh.isRefreshing()) {
             swipeRefresh.setRefreshing(false);
-        }
-        if (progressBar != null && progressBar.getVisibility() != View.GONE) {
-            progressBar.setVisibility(View.GONE);
         }
     }
 
