@@ -432,10 +432,42 @@ public class MainActivity extends AppCompatActivity {
         });
     }
 
+    private boolean isTrustedApkUpdateUrl(String rawUrl) {
+        if (rawUrl == null) return false;
+        try {
+            Uri u = Uri.parse(rawUrl.trim());
+            if (!"https".equalsIgnoreCase(u.getScheme())) return false;
+            String host = u.getHost();
+            if (host == null || host.isEmpty()) return false;
+            String h = host.toLowerCase(java.util.Locale.ROOT);
+            if ("moowpay.web.id".equals(h) || "api.moowpay.web.id".equals(h)) return true;
+            if ("github.com".equals(h)) {
+                String path = u.getPath() != null ? u.getPath() : "";
+                return path.startsWith("/kaidoalip/MoowPay-apk/");
+            }
+            return "objects.githubusercontent.com".equals(h)
+                    || "release-assets.githubusercontent.com".equals(h);
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private boolean isMoowPayFirstPartyHost(String rawUrl) {
+        try {
+            Uri u = Uri.parse(rawUrl);
+            String host = u.getHost();
+            return "https".equalsIgnoreCase(u.getScheme())
+                    && host != null
+                    && "moowpay.web.id".equalsIgnoreCase(host);
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
     private void startInAppApkUpdate(String rawUrl) {
         if (apkDownloading) return;
-        if (rawUrl == null || (!rawUrl.startsWith("https://") && !rawUrl.startsWith("http://"))) {
-            emitUpdateProgress(0, "Tautan pembaruan tidak valid.", true);
+        if (!isTrustedApkUpdateUrl(rawUrl)) {
+            emitUpdateProgress(0, "Tautan pembaruan tidak diizinkan.", true);
             return;
         }
         apkDownloading = true;
@@ -444,16 +476,21 @@ public class MainActivity extends AppCompatActivity {
         new Thread(() -> {
             HttpURLConnection conn = null;
             try {
-                String currentUrl = rawUrl;
+                String currentUrl = rawUrl.trim();
                 int redirects = 0;
                 while (redirects < 5) {
+                    if (!isTrustedApkUpdateUrl(currentUrl)) {
+                        throw new Exception("Host tujuan pembaruan tidak diizinkan");
+                    }
                     conn = (HttpURLConnection) new URL(currentUrl).openConnection();
                     conn.setConnectTimeout(15000);
                     conn.setReadTimeout(30000);
                     conn.setInstanceFollowRedirects(false);
-                    String cookie = CookieManager.getInstance().getCookie(currentUrl);
-                    if (cookie != null && !cookie.isEmpty()) {
-                        conn.setRequestProperty("Cookie", cookie);
+                    if (isMoowPayFirstPartyHost(currentUrl)) {
+                        String cookie = CookieManager.getInstance().getCookie(currentUrl);
+                        if (cookie != null && !cookie.isEmpty()) {
+                            conn.setRequestProperty("Cookie", cookie);
+                        }
                     }
                     conn.setRequestProperty("User-Agent", "MoowPayApp/" + BuildConfig.VERSION_NAME);
                     int code = conn.getResponseCode();
@@ -461,7 +498,7 @@ public class MainActivity extends AppCompatActivity {
                         String loc = conn.getHeaderField("Location");
                         conn.disconnect();
                         if (loc == null || loc.isEmpty()) throw new Exception("Redirect kosong");
-                        currentUrl = loc;
+                        currentUrl = new URL(new URL(currentUrl), loc).toString();
                         redirects++;
                         continue;
                     }

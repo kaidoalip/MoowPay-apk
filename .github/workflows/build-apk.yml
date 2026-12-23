@@ -46,7 +46,7 @@ jobs:
         run: |
           cd app/build/outputs/apk/release
           sha256sum app-release.apk > SHA256SUMS.txt
-          echo "## MoowPay APK v2.5.8 SHA-256" >> "$GITHUB_STEP_SUMMARY"
+          echo "## MoowPay APK v2.5.9 SHA-256" >> "$GITHUB_STEP_SUMMARY"
           echo '```text' >> "$GITHUB_STEP_SUMMARY"
           cat SHA256SUMS.txt >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
@@ -58,7 +58,7 @@ jobs:
       - name: Upload MoowPay APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MoowPay-v2.5.8-Release-APK
+          name: MoowPay-v2.5.9-Release-APK
           path: |
             app/build/outputs/apk/release/app-release.apk
             app/build/outputs/apk/release/SHA256SUMS.txt
