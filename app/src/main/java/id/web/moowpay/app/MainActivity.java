@@ -3,6 +3,8 @@ package id.web.moowpay.app;
 import android.annotation.SuppressLint;
 import android.app.DownloadManager;
 import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.net.Uri;
@@ -21,6 +23,7 @@ import android.util.Base64;
 import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.Window;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
@@ -65,6 +68,7 @@ import com.google.firebase.messaging.FirebaseMessaging;
 import org.json.JSONObject;
 
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
@@ -80,6 +84,7 @@ import java.security.Signature;
 import java.security.cert.Certificate;
 import java.security.spec.ECGenParameterSpec;
 import java.util.Arrays;
+import java.util.Locale;
 
 public class MainActivity extends AppCompatActivity {
 
@@ -89,9 +94,14 @@ public class MainActivity extends AppCompatActivity {
     private static final String BIO_KEYSTORE = "AndroidKeyStore";
     private static final String BIO_KEY_ALIAS = "moowpay_bio_ec256_v1";
 
+    private static final String PREF_UI = "moowpay_ui";
+    private static final String KEY_WEB_DARK = "web_dark";
+    private static final long MIN_APK_BYTES = 200_000L;
+
     private WebView webView;
-    private DynamicIslandPtrLayout swipeRefresh;
-    private RoyalVaultSplashView royalSplash;
+    private PrecisionRingPtrLayout swipeRefresh;
+    private MoowpaySignatureSplashView signatureSplash;
+    private volatile boolean trustedOriginLoaded = false;
     private float edgeSwipeStartX = -1f;
     private float edgeSwipeStartY = -1f;
     private boolean edgeSwipeTracking = false;
@@ -130,15 +140,27 @@ public class MainActivity extends AppCompatActivity {
 
         webView = findViewById(R.id.webView);
         swipeRefresh = findViewById(R.id.swipeRefresh);
-        royalSplash = findViewById(R.id.royalSplash);
+        signatureSplash = findViewById(R.id.signatureSplash);
 
-        applySystemBars(false);
+        boolean initialDark = resolveInitialDarkTheme();
+        applySystemBars(initialDark);
+        if (signatureSplash != null) signatureSplash.setDarkTheme(initialDark);
+        if (swipeRefresh != null) swipeRefresh.setDarkTheme(initialDark);
+
+        cleanupStaleApkUpdates();
+        WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG);
 
         WebSettings s = webView.getSettings();
         s.setJavaScriptEnabled(true);
         s.setDomStorageEnabled(true);
         s.setDatabaseEnabled(true);
         s.setAllowFileAccess(false);
+        s.setAllowContentAccess(false);
+        s.setGeolocationEnabled(false);
+        s.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            s.setSafeBrowsingEnabled(true);
+        }
         s.setLoadWithOverviewMode(true);
         s.setUseWideViewPort(true);
         s.setBuiltInZoomControls(false);
@@ -179,8 +201,8 @@ public class MainActivity extends AppCompatActivity {
                     return true;
                 }
 
-                // Tautan internal tetap di dalam WebView
-                if (("https".equals(scheme) || "http".equals(scheme)) && APP_HOST.equals(host)) {
+                // Tautan internal wajib HTTPS tetap di dalam WebView
+                if ("https".equals(scheme) && APP_HOST.equals(host)) {
                     return false;
                 }
 
@@ -191,41 +213,49 @@ public class MainActivity extends AppCompatActivity {
 
             @Override
             public void onPageStarted(WebView view, String url, Bitmap favicon) {
+                trustedOriginLoaded = isTrustedUserPageUrl(url);
                 scheduleLoadingTimeout();
                 syncSwipeRefreshForUrl(url);
             }
 
             @Override
             public void onPageFinished(WebView view, String url) {
+                trustedOriginLoaded = isTrustedUserPageUrl(url);
                 resetLoadingIndicators();
-                if (royalSplash != null) royalSplash.markPageReady();
+                if (signatureSplash != null) signatureSplash.markPageReady();
                 syncSwipeRefreshForUrl(url);
                 CookieManager.getInstance().flush();
-                // Sinkronkan warna status bar dengan tema aktif web
-                view.evaluateJavascript(
-                        "(function(){var r=document.documentElement,sync=function(){if(window.MoowPayAndroid){window.MoowPayAndroid.setTheme(r.getAttribute('data-theme')==='dark');}};sync();if(!window.__mpThemeObs){window.__mpThemeObs=new MutationObserver(sync);window.__mpThemeObs.observe(r,{attributes:true,attributeFilter:['data-theme']});}})();",
-                        null
-                );
+                if (trustedOriginLoaded) {
+                    // Sinkronkan warna status bar, PTR, & preferensi Mode Gelap dengan tema aktif web
+                    view.evaluateJavascript(
+                            "(function(){var r=document.documentElement,sync=function(){if(window.MoowPayAndroid){window.MoowPayAndroid.setTheme(r.getAttribute('data-theme')==='dark');}};sync();if(!window.__mpThemeObs){window.__mpThemeObs=new MutationObserver(sync);window.__mpThemeObs.observe(r,{attributes:true,attributeFilter:['data-theme']});}})();",
+                            null
+                    );
+                }
             }
 
             @Override
             public void onReceivedSslError(WebView view, SslErrorHandler handler, SslError error) {
+                trustedOriginLoaded = false;
                 resetLoadingIndicators();
-                if (royalSplash != null) royalSplash.markPageReady();
+                if (signatureSplash != null) signatureSplash.markPageReady();
                 handler.cancel();
             }
 
             @Override
             public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
                 if (request != null && request.isForMainFrame()) {
+                    trustedOriginLoaded = false;
                     resetLoadingIndicators();
-                    if (royalSplash != null) royalSplash.markPageReady();
+                    if (signatureSplash != null) signatureSplash.markPageReady();
                     String offlineHtml = "<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
-                            + "<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;font-family:sans-serif;background:#E9EEF5;color:#0F172A;padding:24px;text-align:center}"
-                            + ".box{background:#fff;border:1.5px solid #CBD5E1;border-radius:16px;padding:24px;max-width:320px;width:100%}"
-                            + "h2{margin:0 0 8px;font-size:18px}p{margin:0 0 18px;font-size:14px;color:#475569}"
+                            + "<style>:root{--bg:#EEF2F7;--card:#FFFFFF;--bd:#E2E8F0;--tx:#0F172A;--sub:#475569}"
+                            + "@media(prefers-color-scheme:dark){:root{--bg:#0B1120;--card:#0F172A;--bd:#334155;--tx:#F8FAFC;--sub:#94A3B8}}"
+                            + "body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;font-family:sans-serif;background:var(--bg);color:var(--tx);padding:24px;text-align:center}"
+                            + ".box{background:var(--card);border:1.5px solid var(--bd);border-radius:16px;padding:24px;max-width:320px;width:100%}"
+                            + "h2{margin:0 0 8px;font-size:18px}p{margin:0 0 18px;font-size:14px;color:var(--sub);line-height:1.5}"
                             + "button{background:#2563EB;color:#fff;border:none;border-radius:10px;padding:12px 20px;font-weight:700;font-size:14px;width:100%}</style></head>"
-                            + "<body><div class='box'><h2>Koneksi Terputus</h2><p>Periksa internet Anda lalu coba muat ulang halaman MoowPay.</p>"
+                            + "<body><div class='box'><h2>Koneksi Terputus</h2><p>Periksa koneksi internet Anda lalu muat ulang halaman MOOWPAY.</p>"
                             + "<button onclick=\"location.href='" + START_URL + "'\">Coba Lagi</button></div></body></html>";
                     view.loadDataWithBaseURL(null, offlineHtml, "text/html", "UTF-8", null);
                 }
@@ -235,6 +265,7 @@ public class MainActivity extends AppCompatActivity {
         webView.setWebChromeClient(new WebChromeClient() {
             @Override
             public void onProgressChanged(WebView view, int newProgress) {
+                if (signatureSplash != null) signatureSplash.setLoadProgress(newProgress);
                 if (newProgress >= 100) resetLoadingIndicators();
             }
 
@@ -258,10 +289,15 @@ public class MainActivity extends AppCompatActivity {
                     openExternal(Uri.parse(url));
                     return;
                 }
-                if (url != null && (url.startsWith("http://") || url.startsWith("https://"))) {
+                if (url != null && url.startsWith("https://")) {
                     DownloadManager.Request req = new DownloadManager.Request(Uri.parse(url));
                     req.setMimeType(mimeType);
-                    req.addRequestHeader("Cookie", CookieManager.getInstance().getCookie(url));
+                    if (isMoowPayFirstPartyHost(url)) {
+                        String ck = CookieManager.getInstance().getCookie(url);
+                        if (ck != null && !ck.isEmpty()) {
+                            req.addRequestHeader("Cookie", ck);
+                        }
+                    }
                     req.addRequestHeader("User-Agent", userAgent);
                     String filename = URLUtil.guessFileName(url, contentDisposition, mimeType);
                     req.setTitle(filename);
@@ -310,16 +346,14 @@ public class MainActivity extends AppCompatActivity {
 
         String deepUrl = extractSafeTargetUrl(getIntent());
         if (deepUrl != null) {
+            if (signatureSplash != null) signatureSplash.startColdLaunch();
             webView.loadUrl(deepUrl);
         } else if (savedInstanceState != null) {
-            if (royalSplash != null) royalSplash.skipImmediately();
+            if (signatureSplash != null) signatureSplash.skipImmediately();
             webView.restoreState(savedInstanceState);
         } else {
-            if (royalSplash != null) royalSplash.startColdLaunch();
+            if (signatureSplash != null) signatureSplash.startColdLaunch();
             webView.loadUrl(START_URL);
-        }
-        if (deepUrl != null && royalSplash != null) {
-            royalSplash.startColdLaunch();
         }
     }
 
@@ -349,8 +383,8 @@ public class MainActivity extends AppCompatActivity {
             Bundle ex = intent.getExtras();
             if (ex != null) u = ex.getString("url");
         }
-        if (u != null && u.startsWith(APP_ORIGIN + "/")) {
-            return u;
+        if (isTrustedUserPageUrl(u)) {
+            return u.trim();
         }
         return null;
     }
@@ -461,12 +495,64 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private boolean isMoowPayFirstPartyHost(String rawUrl) {
+        if (rawUrl == null || rawUrl.trim().isEmpty()) return false;
         try {
-            Uri u = Uri.parse(rawUrl);
+            Uri u = Uri.parse(rawUrl.trim());
             String host = u.getHost();
             return "https".equalsIgnoreCase(u.getScheme())
                     && host != null
-                    && "moowpay.web.id".equalsIgnoreCase(host);
+                    && APP_HOST.equalsIgnoreCase(host);
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private boolean isTrustedUserPageUrl(String rawUrl) {
+        if (!isMoowPayFirstPartyHost(rawUrl)) return false;
+        try {
+            Uri u = Uri.parse(rawUrl.trim());
+            String path = u.getPath() == null ? "" : u.getPath().toLowerCase(Locale.ROOT);
+            return !path.startsWith("/admin");
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private boolean resolveInitialDarkTheme() {
+        try {
+            SharedPreferences sp = getSharedPreferences(PREF_UI, MODE_PRIVATE);
+            if (sp.contains(KEY_WEB_DARK)) {
+                return sp.getBoolean(KEY_WEB_DARK, false);
+            }
+        } catch (Exception ignored) { }
+        int nightFlags = getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
+        return nightFlags == Configuration.UI_MODE_NIGHT_YES;
+    }
+
+    private void cleanupStaleApkUpdates() {
+        if (apkDownloading) return;
+        try {
+            File dir = new File(getCacheDir(), "updates");
+            if (dir.exists() && dir.isDirectory()) {
+                File[] files = dir.listFiles();
+                if (files != null) {
+                    for (File f : files) {
+                        if (f != null && f.isFile()) {
+                            //noinspection ResultOfMethodCallIgnored
+                            f.delete();
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) { }
+    }
+
+    private static boolean isValidApkFile(File file) {
+        if (file == null || !file.exists() || file.length() < MIN_APK_BYTES) return false;
+        try (FileInputStream fis = new FileInputStream(file)) {
+            byte[] header = new byte[4];
+            if (fis.read(header) != 4) return false;
+            return header[0] == 0x50 && header[1] == 0x4B && header[2] == 0x03 && header[3] == 0x04;
         } catch (Exception ignored) {
             return false;
         }
@@ -539,6 +625,11 @@ public class MainActivity extends AppCompatActivity {
                             emitUpdateProgress(pct, "Mengunduh pembaruan...", false);
                         }
                     }
+                }
+                if (!isValidApkFile(tmp)) {
+                    //noinspection ResultOfMethodCallIgnored
+                    tmp.delete();
+                    throw new Exception("File pembaruan tidak valid atau korup");
                 }
                 if (out.exists()) out.delete();
                 if (!tmp.renameTo(out)) throw new Exception("Gagal menyimpan file APK");
@@ -923,16 +1014,29 @@ public class MainActivity extends AppCompatActivity {
     public class AndroidBridge {
         @JavascriptInterface
         public void setTheme(boolean isDark) {
-            runOnUiThread(() -> applySystemBars(isDark));
+            if (!trustedOriginLoaded) return;
+            try {
+                getSharedPreferences(PREF_UI, MODE_PRIVATE)
+                        .edit()
+                        .putBoolean(KEY_WEB_DARK, isDark)
+                        .apply();
+            } catch (Exception ignored) { }
+            runOnUiThread(() -> {
+                applySystemBars(isDark);
+                if (signatureSplash != null) signatureSplash.setDarkTheme(isDark);
+                if (swipeRefresh != null) swipeRefresh.setDarkTheme(isDark);
+            });
         }
 
         @JavascriptInterface
         public void downloadAndInstallApk(String url) {
+            if (!trustedOriginLoaded) return;
             startInAppApkUpdate(url);
         }
 
         @JavascriptInterface
         public void openExternalUrl(String url) {
+            if (!trustedOriginLoaded) return;
             if (url != null && (url.startsWith("https://") || url.startsWith("http://"))) {
                 runOnUiThread(() -> openExternal(Uri.parse(url)));
             }
@@ -940,21 +1044,31 @@ public class MainActivity extends AppCompatActivity {
 
         @JavascriptInterface
         public boolean isBiometricAvailable() {
+            if (!trustedOriginLoaded) return false;
             return checkBiometricStrongAvailable();
         }
 
         @JavascriptInterface
         public void registerBiometric(String reqId, String challenge, String origin) {
+            if (!trustedOriginLoaded) {
+                emitBioError(reqId, "Origin halaman tidak diizinkan.");
+                return;
+            }
             startNativeBioRegister(reqId, challenge, origin);
         }
 
         @JavascriptInterface
         public void authenticateBiometric(String reqId, String challenge, String origin) {
+            if (!trustedOriginLoaded) {
+                emitBioError(reqId, "Origin halaman tidak diizinkan.");
+                return;
+            }
             startNativeBioAuth(reqId, challenge, origin);
         }
 
         @JavascriptInterface
         public void haptic(String style) {
+            if (!trustedOriginLoaded) return;
             runOnUiThread(() -> {
                 if (webView == null) return;
                 int code = "medium".equals(style)
@@ -968,6 +1082,7 @@ public class MainActivity extends AppCompatActivity {
 
         @JavascriptInterface
         public String getFcmToken() {
+            if (!trustedOriginLoaded) return "";
             try {
                 return getSharedPreferences("moowpay_fcm", MODE_PRIVATE).getString("token", "");
             } catch (Exception ignored) {
@@ -977,11 +1092,13 @@ public class MainActivity extends AppCompatActivity {
 
         @JavascriptInterface
         public void refreshFcmToken() {
+            if (!trustedOriginLoaded) return;
             runOnUiThread(() -> fetchFcmToken());
         }
 
         @JavascriptInterface
         public String getFcmError() {
+            if (!trustedOriginLoaded) return "";
             try {
                 return getSharedPreferences("moowpay_fcm", MODE_PRIVATE).getString("err", "");
             } catch (Exception ignored) {
@@ -991,6 +1108,7 @@ public class MainActivity extends AppCompatActivity {
 
         @JavascriptInterface
         public void requestNotificationPermission() {
+            if (!trustedOriginLoaded) return;
             runOnUiThread(() -> {
                 try {
                     if (Build.VERSION.SDK_INT >= 33) {
@@ -1005,11 +1123,15 @@ public class MainActivity extends AppCompatActivity {
 
         @JavascriptInterface
         public boolean isNativeGoogleSignInAvailable() {
-            return true;
+            return trustedOriginLoaded;
         }
 
         @JavascriptInterface
         public void signInWithGoogle(String reqId, String webClientId) {
+            if (!trustedOriginLoaded) {
+                emitGoogleNativeError(reqId, "Origin halaman tidak diizinkan.", false);
+                return;
+            }
             startNativeGoogleSignIn(reqId, webClientId);
         }
     }
@@ -1083,8 +1205,19 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onDestroy() {
         uiHandler.removeCallbacks(loadingTimeoutGuard);
-        if (royalSplash != null) royalSplash.cleanup();
+        if (signatureSplash != null) signatureSplash.cleanup();
         if (swipeRefresh != null) swipeRefresh.cleanup();
+        if (webView != null) {
+            try {
+                webView.stopLoading();
+                webView.removeJavascriptInterface("MoowPayAndroid");
+                if (webView.getParent() instanceof ViewGroup) {
+                    ((ViewGroup) webView.getParent()).removeView(webView);
+                }
+                webView.destroy();
+            } catch (Exception ignored) { }
+            webView = null;
+        }
         super.onDestroy();
     }
 }

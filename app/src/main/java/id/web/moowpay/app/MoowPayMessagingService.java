@@ -15,6 +15,7 @@ import androidx.core.app.NotificationCompat;
 import com.google.firebase.messaging.FirebaseMessagingService;
 import com.google.firebase.messaging.RemoteMessage;
 
+import java.util.Locale;
 import java.util.Map;
 
 public class MoowPayMessagingService extends FirebaseMessagingService {
@@ -24,6 +25,7 @@ public class MoowPayMessagingService extends FirebaseMessagingService {
     public static final String CH_SESSION = "mp_session";
     public static final String CH_SECURITY = "mp_security";
     public static final String EXTRA_TARGET_URL = "mp_target_url";
+    private static final String DEFAULT_TARGET_URL = "https://moowpay.web.id/dashboard?app=1";
 
     public static void ensureChannels(Context ctx) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
@@ -50,6 +52,25 @@ public class MoowPayMessagingService extends FirebaseMessagingService {
         nm.createNotificationChannel(wd);
         nm.createNotificationChannel(sess);
         nm.createNotificationChannel(sec);
+    }
+
+    private static String sanitizeTargetUrl(String rawUrl) {
+        if (rawUrl == null || rawUrl.trim().isEmpty()) return DEFAULT_TARGET_URL;
+        try {
+            Uri u = Uri.parse(rawUrl.trim());
+            String scheme = u.getScheme() == null ? "" : u.getScheme().toLowerCase(Locale.ROOT);
+            String host = u.getHost() == null ? "" : u.getHost().toLowerCase(Locale.ROOT);
+            String path = u.getPath() == null ? "" : u.getPath().toLowerCase(Locale.ROOT);
+            if (!"https".equals(scheme) || !"moowpay.web.id".equals(host)) {
+                return DEFAULT_TARGET_URL;
+            }
+            if (path.startsWith("/admin")) {
+                return DEFAULT_TARGET_URL;
+            }
+            return u.toString();
+        } catch (Exception ignored) {
+            return DEFAULT_TARGET_URL;
+        }
     }
 
     @Override
@@ -82,10 +103,7 @@ public class MoowPayMessagingService extends FirebaseMessagingService {
         if (!CH_TX.equals(channel) && !CH_WD.equals(channel) && !CH_SESSION.equals(channel) && !CH_SECURITY.equals(channel)) {
             channel = CH_TX;
         }
-        String targetUrl = data.get("url");
-        if (targetUrl == null || !targetUrl.startsWith("https://moowpay.web.id/")) {
-            targetUrl = "https://moowpay.web.id/dashboard?app=1";
-        }
+        String targetUrl = sanitizeTargetUrl(data.get("url"));
 
         Intent intent = new Intent(this, MainActivity.class);
         intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
@@ -99,7 +117,8 @@ public class MoowPayMessagingService extends FirebaseMessagingService {
 
         Uri sound = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
         NotificationCompat.Builder nb = new NotificationCompat.Builder(this, channel)
-                .setSmallIcon(R.mipmap.ic_launcher)
+                .setSmallIcon(R.drawable.ic_stat_moowpay)
+                .setColor(0xFF2563EB)
                 .setContentTitle(title)
                 .setContentText(body)
                 .setStyle(new NotificationCompat.BigTextStyle().bigText(body))

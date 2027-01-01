@@ -4,7 +4,7 @@
     android:layout_height="match_parent"
     android:fitsSystemWindows="true">
 
-    <id.web.moowpay.app.DynamicIslandPtrLayout
+    <id.web.moowpay.app.PrecisionRingPtrLayout
         android:id="@+id/swipeRefresh"
         android:layout_width="match_parent"
         android:layout_height="match_parent">
@@ -15,10 +15,10 @@
             android:layout_height="match_parent"
             android:overScrollMode="never" />
 
-    </id.web.moowpay.app.DynamicIslandPtrLayout>
+    </id.web.moowpay.app.PrecisionRingPtrLayout>
 
-    <id.web.moowpay.app.RoyalVaultSplashView
-        android:id="@+id/royalSplash"
+    <id.web.moowpay.app.MoowpaySignatureSplashView
+        android:id="@+id/signatureSplash"
         android:layout_width="match_parent"
         android:layout_height="match_parent" />
 </FrameLayout>
