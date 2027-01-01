@@ -1,7 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <color name="moow_primary">#2563EB</color>
-    <color name="moow_bg_light">#E9EEF5</color>
+    <color name="moow_primary_deep">#1D4ED8</color>
+    <color name="moow_bg_light">#F1F5F9</color>
     <color name="moow_surface_light">#FFFFFF</color>
     <color name="moow_bg_dark">#0B1120</color>
+    <color name="moow_slate_dark">#0F172A</color>
+    <color name="moow_slate_card">#1E293B</color>
+    <color name="moow_window_bg">#F1F5F9</color>
+    <color name="moow_bar_bg">#FFFFFF</color>
 </resources>

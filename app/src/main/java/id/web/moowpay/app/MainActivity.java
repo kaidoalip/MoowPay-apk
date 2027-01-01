@@ -55,7 +55,6 @@ import androidx.core.content.ContextCompat;
 import androidx.core.content.FileProvider;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
-import androidx.swiperefreshlayout.widget.SwipeRefreshLayout;
 
 import android.Manifest;
 import android.content.pm.PackageManager;
@@ -91,7 +90,8 @@ public class MainActivity extends AppCompatActivity {
     private static final String BIO_KEY_ALIAS = "moowpay_bio_ec256_v1";
 
     private WebView webView;
-    private SwipeRefreshLayout swipeRefresh;
+    private DynamicIslandPtrLayout swipeRefresh;
+    private RoyalVaultSplashView royalSplash;
     private float edgeSwipeStartX = -1f;
     private float edgeSwipeStartY = -1f;
     private boolean edgeSwipeTracking = false;
@@ -130,6 +130,7 @@ public class MainActivity extends AppCompatActivity {
 
         webView = findViewById(R.id.webView);
         swipeRefresh = findViewById(R.id.swipeRefresh);
+        royalSplash = findViewById(R.id.royalSplash);
 
         applySystemBars(false);
 
@@ -152,7 +153,6 @@ public class MainActivity extends AppCompatActivity {
 
         webView.addJavascriptInterface(new AndroidBridge(), "MoowPayAndroid");
 
-        swipeRefresh.setColorSchemeColors(Color.parseColor("#2563EB"));
         swipeRefresh.setOnRefreshListener(() -> {
             scheduleLoadingTimeout();
             webView.reload();
@@ -198,6 +198,7 @@ public class MainActivity extends AppCompatActivity {
             @Override
             public void onPageFinished(WebView view, String url) {
                 resetLoadingIndicators();
+                if (royalSplash != null) royalSplash.markPageReady();
                 syncSwipeRefreshForUrl(url);
                 CookieManager.getInstance().flush();
                 // Sinkronkan warna status bar dengan tema aktif web
@@ -210,6 +211,7 @@ public class MainActivity extends AppCompatActivity {
             @Override
             public void onReceivedSslError(WebView view, SslErrorHandler handler, SslError error) {
                 resetLoadingIndicators();
+                if (royalSplash != null) royalSplash.markPageReady();
                 handler.cancel();
             }
 
@@ -217,6 +219,7 @@ public class MainActivity extends AppCompatActivity {
             public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
                 if (request != null && request.isForMainFrame()) {
                     resetLoadingIndicators();
+                    if (royalSplash != null) royalSplash.markPageReady();
                     String offlineHtml = "<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
                             + "<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;font-family:sans-serif;background:#E9EEF5;color:#0F172A;padding:24px;text-align:center}"
                             + ".box{background:#fff;border:1.5px solid #CBD5E1;border-radius:16px;padding:24px;max-width:320px;width:100%}"
@@ -309,9 +312,14 @@ public class MainActivity extends AppCompatActivity {
         if (deepUrl != null) {
             webView.loadUrl(deepUrl);
         } else if (savedInstanceState != null) {
+            if (royalSplash != null) royalSplash.skipImmediately();
             webView.restoreState(savedInstanceState);
         } else {
+            if (royalSplash != null) royalSplash.startColdLaunch();
             webView.loadUrl(START_URL);
+        }
+        if (deepUrl != null && royalSplash != null) {
+            royalSplash.startColdLaunch();
         }
     }
 
@@ -1075,6 +1083,8 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onDestroy() {
         uiHandler.removeCallbacks(loadingTimeoutGuard);
+        if (royalSplash != null) royalSplash.cleanup();
+        if (swipeRefresh != null) swipeRefresh.cleanup();
         super.onDestroy();
     }
 }
